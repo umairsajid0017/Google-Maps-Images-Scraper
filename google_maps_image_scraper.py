@@ -6,6 +6,7 @@ import requests
 import csv
 import json
 import threading
+import uuid
 from datetime import datetime
 from selenium import webdriver
 from selenium.webdriver.common.by import By
@@ -120,7 +121,14 @@ class GoogleMapsImageScraper:
             chrome_options.add_argument("--headless=new")  # modern headless: faster & more accurate
         chrome_options.add_argument("--disable-gpu")
         chrome_options.add_argument("--no-sandbox")
+        chrome_options.add_argument("--disable-setuid-sandbox")
         chrome_options.add_argument("--disable-dev-shm-usage")
+        chrome_options.add_argument("--single-process")
+        chrome_options.add_argument("--no-zygote")
+        chrome_options.add_argument("--disable-software-rasterizer")
+        chrome_options.add_argument("--disable-features=VizDisplayCompositor")
+        chrome_options.add_argument("--remote-debugging-pipe")
+        chrome_options.add_argument(f"--user-data-dir=/tmp/chrome-user-data-{os.getpid()}-{threading.get_ident()}-{uuid.uuid4().hex}")
         chrome_options.add_argument("--window-size=1920,1080")
         # Performance: disable unused browser subsystems
         chrome_options.add_argument("--disable-extensions")
@@ -135,79 +143,98 @@ class GoogleMapsImageScraper:
         chrome_options.add_argument("--mute-audio")
         # User agent
         chrome_options.add_argument("user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+
+        chrome_binary = os.environ.get("CHROME_BIN")
+        if chrome_binary:
+            chrome_options.binary_location = chrome_binary
         
         # Initialize WebDriver with multiple fallback approaches
         self.driver = None
         initialization_error = None
+
+        fixed_driver_path = os.environ.get("CHROMEDRIVER_PATH")
+        if fixed_driver_path:
+            try:
+                self.driver = webdriver.Chrome(
+                    service=Service(fixed_driver_path),
+                    options=chrome_options
+                )
+                self.driver.set_window_size(1920, 1080)
+                logger.info(f"WebDriver initialized successfully with fixed env path: {fixed_driver_path}")
+            except Exception as e:
+                initialization_error = str(e)
+                logger.warning(f"Fixed env ChromeDriver approach failed: {initialization_error}")
+                raise WebDriverException(f"Failed to initialize WebDriver with configured ChromeDriver. Error: {initialization_error}")
         
         # Approach 1: Try with webdriver-manager but fix the path
-        try:
-            chrome_driver_path = ChromeDriverManager().install()
+        if self.driver is None:
+            try:
+                chrome_driver_path = ChromeDriverManager().install()
             
-            # Fix the common webdriver-manager path issue
-            import platform
-            is_windows = platform.system() == "Windows"
-            exe_ext = ".exe" if is_windows else ""
+                # Fix the common webdriver-manager path issue
+                import platform
+                is_windows = platform.system() == "Windows"
+                exe_ext = ".exe" if is_windows else ""
             
-            if "THIRD_PARTY_NOTICES" in chrome_driver_path or (is_windows and not chrome_driver_path.endswith(".exe")):
-                # Try to find the actual chromedriver in the same directory
-                import glob
-                driver_dir = os.path.dirname(chrome_driver_path)
-                possible_paths = glob.glob(os.path.join(driver_dir, f"**/chromedriver{exe_ext}"), recursive=True)
-                if possible_paths:
-                    chrome_driver_path = possible_paths[0]
-                    logger.info(f"Fixed ChromeDriver path to: {chrome_driver_path}")
-                else:
-                    # Try parent directories
-                    parent_dir = os.path.dirname(driver_dir)
-                    possible_paths = glob.glob(os.path.join(parent_dir, f"**/chromedriver{exe_ext}"), recursive=True)
+                if "THIRD_PARTY_NOTICES" in chrome_driver_path or (is_windows and not chrome_driver_path.endswith(".exe")):
+                    # Try to find the actual chromedriver in the same directory
+                    import glob
+                    driver_dir = os.path.dirname(chrome_driver_path)
+                    possible_paths = glob.glob(os.path.join(driver_dir, f"**/chromedriver{exe_ext}"), recursive=True)
                     if possible_paths:
                         chrome_driver_path = possible_paths[0]
-                        logger.info(f"Found ChromeDriver in parent directory: {chrome_driver_path}")
+                        logger.info(f"Fixed ChromeDriver path to: {chrome_driver_path}")
                     else:
-                        raise Exception(f"Could not locate chromedriver{exe_ext}")
+                        # Try parent directories
+                        parent_dir = os.path.dirname(driver_dir)
+                        possible_paths = glob.glob(os.path.join(parent_dir, f"**/chromedriver{exe_ext}"), recursive=True)
+                        if possible_paths:
+                            chrome_driver_path = possible_paths[0]
+                            logger.info(f"Found ChromeDriver in parent directory: {chrome_driver_path}")
+                        else:
+                            raise Exception(f"Could not locate chromedriver{exe_ext}")
             
-            self.driver = webdriver.Chrome(
-                service=Service(chrome_driver_path),
-                options=chrome_options
-            )
-            self.driver.maximize_window()
-            logger.info("WebDriver initialized successfully with fixed path")
-            
-        except Exception as e:
-            initialization_error = str(e)
-            logger.warning(f"First WebDriver approach failed: {initialization_error}")
-            
-            # Approach 2: Try without webdriver-manager (use Chrome from PATH)
-            try:
-                logger.info("Trying WebDriver initialization without webdriver-manager...")
-                self.driver = webdriver.Chrome(options=chrome_options)
+                self.driver = webdriver.Chrome(
+                    service=Service(chrome_driver_path),
+                    options=chrome_options
+                )
                 self.driver.maximize_window()
-                logger.info("WebDriver initialized successfully without webdriver-manager")
-                
-            except Exception as e2:
-                initialization_error = str(e2)
-                logger.warning(f"Second WebDriver approach failed: {initialization_error}")
-                
-                # Approach 3: Try downloading ChromeDriver manually
+                logger.info("WebDriver initialized successfully with fixed path")
+            
+            except Exception as e:
+                initialization_error = str(e)
+                logger.warning(f"First WebDriver approach failed: {initialization_error}")
+            
+                # Approach 2: Try without webdriver-manager (use Chrome from PATH)
                 try:
-                    logger.info("Attempting manual ChromeDriver download...")
-                    manual_driver_path = self._download_chromedriver_manually()
+                    logger.info("Trying WebDriver initialization without webdriver-manager...")
+                    self.driver = webdriver.Chrome(options=chrome_options)
+                    self.driver.maximize_window()
+                    logger.info("WebDriver initialized successfully without webdriver-manager")
+                
+                except Exception as e2:
+                    initialization_error = str(e2)
+                    logger.warning(f"Second WebDriver approach failed: {initialization_error}")
+                
+                    # Approach 3: Try downloading ChromeDriver manually
+                    try:
+                        logger.info("Attempting manual ChromeDriver download...")
+                        manual_driver_path = self._download_chromedriver_manually()
                     
-                    if manual_driver_path and os.path.exists(manual_driver_path):
-                        self.driver = webdriver.Chrome(
-                            service=Service(manual_driver_path),
-                            options=chrome_options
-                        )
-                        self.driver.maximize_window()
-                        logger.info("WebDriver initialized successfully with manual ChromeDriver")
-                    else:
-                        raise Exception("Manual ChromeDriver download failed")
+                        if manual_driver_path and os.path.exists(manual_driver_path):
+                            self.driver = webdriver.Chrome(
+                                service=Service(manual_driver_path),
+                                options=chrome_options
+                            )
+                            self.driver.maximize_window()
+                            logger.info("WebDriver initialized successfully with manual ChromeDriver")
+                        else:
+                            raise Exception("Manual ChromeDriver download failed")
                         
-                except Exception as e3:
-                    initialization_error = str(e3)
-                    logger.error(f"All WebDriver initialization approaches failed. Last error: {initialization_error}")
-                    raise WebDriverException(f"Failed to initialize WebDriver after all attempts. Error: {initialization_error}")
+                    except Exception as e3:
+                        initialization_error = str(e3)
+                        logger.error(f"All WebDriver initialization approaches failed. Last error: {initialization_error}")
+                        raise WebDriverException(f"Failed to initialize WebDriver after all attempts. Error: {initialization_error}")
         
         if self.driver is None:
             raise WebDriverException(f"Failed to initialize WebDriver. Error: {initialization_error}")
@@ -1322,7 +1349,7 @@ class GoogleMapsImageScraper:
             logger.error(f"Error extracting URLs for {location_name}: {str(e)}")
             return []
 
-    def fast_extract_urls(self, location_name, max_images=20, callback=None):
+    def fast_extract_urls(self, location_name, max_images=20, callback=None, skip_images=0):
         """
         Fast URL extraction using photo-grid scrolling + bulk JS extraction.
         ~5-10x faster than extract_urls_only — no per-image "Next" clicking.
@@ -1339,7 +1366,7 @@ class GoogleMapsImageScraper:
         image_urls = set()
 
         try:
-            logger.info(f"[FAST] Starting fast extraction for: {location_name}")
+            logger.info(f"[FAST] Starting fast extraction for: {location_name} (skip_images={skip_images})")
 
             # ── 1. Navigate to Google Maps and search ────────────────────────
             self.driver.get("https://www.google.com/maps")
@@ -1497,6 +1524,9 @@ class GoogleMapsImageScraper:
             logger.info(f"[FAST] Raw URLs found: {len(all_raw)}")
 
             # ── 6. Deduplicate, convert to high-res, fire callback ────────────
+            skipped_urls = set()
+            seen_unique = 0
+
             for url in all_raw:
                 if not url or not any(d in url for d in ('googleusercontent', 'lh3.google', 'lh5.google', 'lh6.google')):
                     continue
@@ -1505,13 +1535,22 @@ class GoogleMapsImageScraper:
                     r'=(w\d+-h\d+|w\d+|h\d+|s\d+)(.*)', '=w0-h0-k-no', url
                 )
 
-                if high_res not in image_urls:
-                    image_urls.add(high_res)
-                    if callback:
-                        callback(high_res)
+                if high_res in image_urls or high_res in skipped_urls:
+                    continue
 
-                    if max_images and len(image_urls) >= max_images:
-                        break
+                seen_unique += 1
+                if seen_unique <= skip_images:
+                    skipped_urls.add(high_res)
+                    continue
+
+                if callback and callback(high_res) is False:
+                    skipped_urls.add(high_res)
+                    continue
+
+                image_urls.add(high_res)
+
+                if max_images and len(image_urls) >= max_images:
+                    break
 
 
             logger.info(
@@ -1523,14 +1562,14 @@ class GoogleMapsImageScraper:
                 logger.warning(
                     "[FAST] No images found via fast method — falling back to gallery extraction"
                 )
-                return self.extract_urls_only(location_name, max_images, callback=callback)
+                return self.extract_urls_only(location_name, max_images, callback=callback, skip_images=skip_images)
 
             return list(image_urls)
 
         except Exception as e:
             logger.error(f"[FAST] Fast extraction failed for '{location_name}': {e}")
             logger.info("[FAST] Falling back to standard gallery extraction...")
-            return self.extract_urls_only(location_name, max_images, callback=callback)
+            return self.extract_urls_only(location_name, max_images, callback=callback, skip_images=skip_images)
 
     def process_locations_list(self, locations_list, max_images=None, show_progress=True):
         """

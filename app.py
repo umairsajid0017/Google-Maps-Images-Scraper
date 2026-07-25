@@ -12,9 +12,10 @@ script_dir = os.path.dirname(os.path.abspath(__file__))
 if script_dir not in sys.path:
     sys.path.insert(0, script_dir)
 
-from google_maps_image_scraper import GoogleMapsImageScraper
+from cloud_run_scraper import GoogleMapsImageScraper
 
 app = Flask(__name__)
+app.logger.setLevel("INFO")
 
 # ─── Concurrency Configuration ────────────────────────────────────────────────
 # Maximum number of Chrome/Selenium scraping jobs that run at the same time.
@@ -150,7 +151,7 @@ def background_scrape_task(location, max_images, skip_images=0):
             timeout=30,
             save_csv=False
         )
-        scraper.extract_urls_only(location, max_images=max_images, callback=on_image_found, skip_images=skip_images)
+        scraper.fast_extract_urls(location, max_images=max_images, callback=on_image_found, skip_images=skip_images)
 
         with jobs_lock:
             if location in jobs:
@@ -292,5 +293,3 @@ if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
     host = os.environ.get('HOST', '0.0.0.0')
     app.run(host=host, port=port, threaded=True)
-
-
