@@ -10,4 +10,9 @@ venv/
 .idea/
 .vscode/
 *.json
-!test.json
+.codex-build/
+.github/
+Dockerfile.localdeploy
+run.py
+google_maps_image_scraper.py
+Procfile

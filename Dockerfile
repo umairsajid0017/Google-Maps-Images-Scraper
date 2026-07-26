@@ -1,12 +1,5 @@
-# Use the official Python slim image
-FROM python:3.10-slim
-
-# Base packages needed during Playwright install/runtime.
-RUN apt-get update && apt-get install -y \
-    curl \
-    ca-certificates \
-    --no-install-recommends \
-    && rm -rf /var/lib/apt/lists/*
+# Use the official Playwright Python image so browser/runtime deps match.
+FROM mcr.microsoft.com/playwright/python:v1.61.0-jammy
 
 # Set environment variables
 ENV PYTHONUNBUFFERED=1
@@ -19,8 +12,7 @@ WORKDIR /app
 
 # Copy requirements.txt and install Python dependencies
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt \
-    && python -m playwright install --with-deps chromium
+RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy the rest of the application files
 COPY . .

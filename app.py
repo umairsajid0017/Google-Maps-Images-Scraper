@@ -1,295 +1,345 @@
+import utils.transport
+import utils.session
+import json
+import logging
 import os
+import subprocess
 import sys
+import tempfile
 import threading
-import queue
+from collections import deque
 from datetime import datetime
-from flask import Flask, request, jsonify
-import requests
-from PIL import Image
+from hashlib import sha1
 
-# Add current directory to path
-script_dir = os.path.dirname(os.path.abspath(__file__))
-if script_dir not in sys.path:
-    sys.path.insert(0, script_dir)
+from flask import Flask, jsonify, request
 
-from cloud_run_scraper import GoogleMapsImageScraper
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+)
 
 app = Flask(__name__)
 app.logger.setLevel("INFO")
 
-# ─── Concurrency Configuration ────────────────────────────────────────────────
-# Maximum number of Chrome/Selenium scraping jobs that run at the same time.
-# Each active job spins up a headless Chrome instance (~300–500 MB RAM each).
-# Raise this only if your machine has plenty of RAM; lower it if you see crashes.
+script_dir = os.path.dirname(os.path.abspath(__file__))
+if script_dir not in sys.path:
+    sys.path.insert(0, script_dir)
+
 MAX_CONCURRENT_SCRAPERS = 3
+JOB_STATE_DIR = os.path.join(tempfile.gettempdir(), "google-maps-scraper-jobs")
 
-# ─── Sizing Configuration ─────────────────────────────────────────────────────
-# Minimum width required for images to be scraped and returned to the admin panel.
-MIN_IMAGE_WIDTH = 2000
-
-# Semaphore that limits how many jobs can run simultaneously
-scraper_semaphore = threading.Semaphore(MAX_CONCURRENT_SCRAPERS)
-
-# FIFO queue for jobs waiting for a free slot
-pending_queue = queue.Queue()
-
-# ─── Job Registry ─────────────────────────────────────────────────────────────
-# keys: location name (string)
-# values: {
-#     "status": "queued" | "running" | "done" | "error",
-#     "images": [ {url, thumbUrl, description, author}, ... ],
-#     "error": str | None,
-#     "queued_at": datetime,
-#     "started_at": datetime | None,
-#     "completed_at": datetime | None,
-#     "queue_position": int | None
-# }
 jobs = {}
 jobs_lock = threading.Lock()
+pending_queue = deque()
+running_processes = {}
 
 
-def _run_next_from_queue():
-    """
-    Called after a scrape job finishes (or errors).
-    Pops the next pending job from the queue and starts it so the freed
-    semaphore slot is immediately reused.
-    """
+def _ensure_job_dir():
+    os.makedirs(JOB_STATE_DIR, exist_ok=True)
+
+
+def _now():
+    return datetime.utcnow()
+
+
+def _job_file_path(location):
+    digest = sha1(location.encode("utf-8")).hexdigest()
+    return os.path.join(JOB_STATE_DIR, f"{digest}.json")
+
+
+def _serialize_dt(value):
+    return value.isoformat() if value else None
+
+
+def _parse_dt(value):
+    if not value:
+        return None
     try:
-        location, max_images, skip_images = pending_queue.get_nowait()
-        app.logger.info(f"[QUEUE] Dequeued '{location}' (skip_images={skip_images}), starting now.")
-        _start_scrape_thread(location, max_images, skip_images)
-    except queue.Empty:
-        pass  # Nothing waiting — semaphore slot stays free
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
 
 
-def _start_scrape_thread(location, max_images, skip_images=0):
-    """Launch the actual scrape in a daemon thread."""
-    thread = threading.Thread(
-        target=background_scrape_task,
-        args=(location, max_images, skip_images),
-        daemon=True
+def _write_job_file(location, payload):
+    _ensure_job_dir()
+    path = _job_file_path(location)
+    temp_path = f"{path}.tmp"
+    with open(temp_path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=True)
+    os.replace(temp_path, path)
+
+
+def _read_job_file(location):
+    path = _job_file_path(location)
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except Exception as exc:
+        app.logger.warning("[JOB - %s] Failed reading job file: %s", location, exc)
+        return None
+
+
+def _sync_job_from_file(location):
+    payload = _read_job_file(location)
+    if not payload:
+        return jobs.get(location)
+
+    job = jobs.setdefault(
+        location,
+        {
+            "status": payload.get("status", "queued"),
+            "images": payload.get("images", []),
+            "error": payload.get("error"),
+            "queued_at": _parse_dt(payload.get("queued_at")) or _now(),
+            "started_at": _parse_dt(payload.get("started_at")),
+            "completed_at": _parse_dt(payload.get("completed_at")),
+            "queue_position": payload.get("queue_position"),
+        },
     )
-    thread.start()
+    job["status"] = payload.get("status", job["status"])
+    job["images"] = payload.get("images", job.get("images", []))
+    job["error"] = payload.get("error")
+    job["queued_at"] = _parse_dt(payload.get("queued_at")) or job.get("queued_at")
+    job["started_at"] = _parse_dt(payload.get("started_at"))
+    job["completed_at"] = _parse_dt(payload.get("completed_at"))
+    job["queue_position"] = payload.get("queue_position")
+    return job
 
 
-def background_scrape_task(location, max_images, skip_images=0):
-    """
-    The main scraping worker.
-    Acquires the concurrency semaphore before starting Chrome,
-    releases it when done — then kicks off the next queued job.
-    """
-    scraper = None
-    scraper_semaphore.acquire()  # Block here until a slot is free
+def _queue_position_for(location):
+    for index, queued in enumerate(pending_queue, start=1):
+        if queued["location"] == location:
+            return index
+    return None
+
+
+def _stop_running_job(location):
+    process = running_processes.pop(location, None)
+    if not process:
+        return
 
     try:
-        # Mark the job as running now that we have a slot
-        with jobs_lock:
-            if location in jobs:
-                jobs[location]['status'] = 'running'
-                jobs[location]['started_at'] = datetime.now()
-                jobs[location]['queue_position'] = None
-
-        app.logger.info(f"[JOB - {location}] Starting scraper (slot acquired) with skip_images={skip_images}.")
-
-        # Callback: called by the scraper each time a new image URL is found
-        def on_image_found(url):
-            width = 0
-            height = 0
-            try:
-                # Perform a fast streamed HTTP request to check dimensions
-                response = requests.get(url, stream=True, timeout=5)
-                if response.status_code == 200:
-                    img = Image.open(response.raw)
-                    width = img.width
-                    height = img.height
-                    if width < MIN_IMAGE_WIDTH:
-                        app.logger.info(
-                            f"[JOB - {location}] Skipped image due to width "
-                            f"({width} < {MIN_IMAGE_WIDTH}): {url[:60]}..."
-                        )
-                        return False
-                else:
-                    app.logger.warning(
-                        f"[JOB - {location}] Failed to load image status "
-                        f"{response.status_code} for sizing verification: {url[:60]}..."
-                    )
-                    return False
-            except Exception as e:
-                app.logger.warning(
-                    f"[JOB - {location}] Error checking image width: {e} "
-                    f"for: {url[:60]}..."
-                )
-                return False
-
-            with jobs_lock:
-                if location not in jobs:
-                    return False
-                if "googleusercontent.com" in url:
-                    thumb_url = url.replace('=w0-h0-k-no', '=w300-h300-k-no')
-                else:
-                    thumb_url = url
-
-                img_obj = {
-                    'url': url,
-                    'thumbUrl': thumb_url,
-                    'description': f'Google Maps Photo of {location}',
-                    'author': 'Google Maps User',
-                    'width': width,
-                    'height': height
-                }
-
-                if not any(x['url'] == url for x in jobs[location]['images']):
-                    jobs[location]['images'].append(img_obj)
-                    app.logger.info(
-                        f"[JOB - {location}] Found image "
-                        f"#{len(jobs[location]['images'])}: {url[:60]}..."
-                    )
-                return True
-
-        scraper = GoogleMapsImageScraper(
-            headless=True,
-            timeout=30,
-            save_csv=False
-        )
-        scraper.fast_extract_urls(location, max_images=max_images, callback=on_image_found, skip_images=skip_images)
-
-        with jobs_lock:
-            if location in jobs:
-                jobs[location]['status'] = 'done'
-                jobs[location]['completed_at'] = datetime.now()
-                app.logger.info(
-                    f"[JOB - {location}] Completed. "
-                    f"Total images: {len(jobs[location]['images'])}"
-                )
-
-    except Exception as e:
-        app.logger.error(f"[JOB - {location}] Failed: {str(e)}")
-        with jobs_lock:
-            if location in jobs:
-                jobs[location]['status'] = 'error'
-                jobs[location]['error'] = str(e)
-                jobs[location]['completed_at'] = datetime.now()
-    finally:
-        if scraper:
-            try:
-                scraper.close()
-            except Exception:
-                pass
-
-        scraper_semaphore.release()   # Free the slot
-        _run_next_from_queue()        # Start next queued job if any
+        process.terminate()
+        process.wait(timeout=5)
+        app.logger.info("[JOB - %s] Terminated existing worker process.", location)
+    except Exception:
+        try:
+            process.kill()
+        except Exception:
+            pass
 
 
-# ─── Routes ───────────────────────────────────────────────────────────────────
+def _build_job_payload(job):
+    return {
+        "status": job["status"],
+        "images": job["images"],
+        "error": job.get("error"),
+        "queued_at": _serialize_dt(job.get("queued_at")),
+        "started_at": _serialize_dt(job.get("started_at")),
+        "completed_at": _serialize_dt(job.get("completed_at")),
+        "queue_position": job.get("queue_position"),
+    }
 
-@app.route('/scrape', methods=['GET'])
+
+def _launch_worker(location, max_images, skip_images):
+    job = jobs[location]
+    job["status"] = "running"
+    job["started_at"] = _now()
+    job["completed_at"] = None
+    job["error"] = None
+    job["queue_position"] = None
+    _write_job_file(location, _build_job_payload(job))
+
+    worker_args = [
+        sys.executable,
+        os.path.join(script_dir, "scrape_worker.py"),
+        "--job-file",
+        _job_file_path(location),
+        "--location",
+        location,
+        "--max-images",
+        str(max_images),
+        "--skip-images",
+        str(skip_images),
+    ]
+
+    app.logger.info("[JOB - %s] Spawning worker process.", location)
+    process = subprocess.Popen(worker_args, cwd=script_dir)
+    running_processes[location] = process
+
+
+def _start_next_queued_jobs():
+    while pending_queue and len(running_processes) < MAX_CONCURRENT_SCRAPERS:
+        queued = pending_queue.popleft()
+        location = queued["location"]
+        if location not in jobs or jobs[location]["status"] != "queued":
+            continue
+        app.logger.info("[QUEUE] Dequeued '%s' (skip_images=%s), starting now.", location, queued["skip_images"])
+        _launch_worker(location, queued["max_images"], queued["skip_images"])
+
+    for queued in pending_queue:
+        location = queued["location"]
+        if location in jobs:
+            jobs[location]["queue_position"] = _queue_position_for(location)
+            _write_job_file(location, _build_job_payload(jobs[location]))
+
+
+def _reap_finished_processes():
+    finished_locations = []
+
+    for location, process in list(running_processes.items()):
+        return_code = process.poll()
+        if return_code is None:
+            _sync_job_from_file(location)
+            continue
+
+        _sync_job_from_file(location)
+        job = jobs.get(location)
+        if job and job["status"] == "running":
+            if return_code == 0:
+                job["status"] = "done"
+                job["completed_at"] = _now()
+            else:
+                job["status"] = "error"
+                job["error"] = f"Worker exited with code {return_code}"
+                job["completed_at"] = _now()
+            _write_job_file(location, _build_job_payload(job))
+
+        finished_locations.append(location)
+
+    for location in finished_locations:
+        running_processes.pop(location, None)
+
+    _start_next_queued_jobs()
+
+
+@app.route("/scrape", methods=["GET"])
 def scrape():
-    location = request.args.get('location')
+    location = request.args.get("location")
     if not location:
-        return jsonify({'success': False, 'error': 'Location parameter is required'}), 400
+        return jsonify({"success": False, "error": "Location parameter is required"}), 400
 
-    max_images_str = request.args.get('max_images', '20')
     try:
-        max_images = int(max_images_str)
+        max_images = int(request.args.get("max_images", "20"))
     except ValueError:
         max_images = 20
 
-    skip_images_str = request.args.get('skip_images', '0')
     try:
-        skip_images = int(skip_images_str)
+        skip_images = int(request.args.get("skip_images", "0"))
     except ValueError:
         skip_images = 0
 
-    force_refresh = request.args.get('refresh', '0') == '1'
+    force_refresh = request.args.get("refresh", "0") == "1"
 
     with jobs_lock:
+        _reap_finished_processes()
         job = jobs.get(location)
+        if job:
+            _sync_job_from_file(location)
+            job = jobs.get(location)
 
-        # Start a new job if: no existing job, force-refresh, or previous error
-        if not job or force_refresh or job['status'] == 'error':
-            # How many slots are currently free (read under jobs_lock for consistency)
-            slots_free = scraper_semaphore._value
+        should_start = not job or force_refresh or job["status"] == "error"
 
-            # If skip_images > 0, preserve already scraped images so we append to them
+        if should_start:
+            if force_refresh:
+                pending_queue_copy = deque()
+                for queued in pending_queue:
+                    if queued["location"] != location:
+                        pending_queue_copy.append(queued)
+                pending_queue.clear()
+                pending_queue.extend(pending_queue_copy)
+                _stop_running_job(location)
+
             existing_images = []
-            if skip_images > 0 and job and 'images' in job:
-                existing_images = job['images']
+            if skip_images > 0 and job:
+                existing_images = job.get("images", [])
 
-            if slots_free > 0:
-                # A slot is available — start immediately
-                app.logger.info(f"[SCRAPE] Slot available, starting '{location}' immediately (skip_images={skip_images}).")
-                jobs[location] = {
-                    'status': 'running',
-                    'images': existing_images,
-                    'error': None,
-                    'queued_at': datetime.now(),
-                    'started_at': datetime.now(),
-                    'completed_at': None,
-                    'queue_position': None,
-                }
-                _start_scrape_thread(location, max_images, skip_images)
+            jobs[location] = {
+                "status": "queued",
+                "images": existing_images,
+                "error": None,
+                "queued_at": _now(),
+                "started_at": None,
+                "completed_at": None,
+                "queue_position": None,
+            }
+
+            if len(running_processes) < MAX_CONCURRENT_SCRAPERS:
+                app.logger.info("[SCRAPE] Slot available, starting '%s' immediately (skip_images=%s).", location, skip_images)
+                _launch_worker(location, max_images, skip_images)
             else:
-                # All slots busy — enqueue
-                queue_pos = pending_queue.qsize() + 1
-                app.logger.info(
-                    f"[SCRAPE] All {MAX_CONCURRENT_SCRAPERS} slots busy. "
-                    f"Queuing '{location}' at position #{queue_pos} (skip_images={skip_images})."
+                pending_queue.append(
+                    {
+                        "location": location,
+                        "max_images": max_images,
+                        "skip_images": skip_images,
+                    }
                 )
-                jobs[location] = {
-                    'status': 'queued',
-                    'images': existing_images,
-                    'error': None,
-                    'queued_at': datetime.now(),
-                    'started_at': None,
-                    'completed_at': None,
-                    'queue_position': queue_pos,
-                }
-                pending_queue.put((location, max_images, skip_images))
-
-            job = jobs[location]
+                jobs[location]["status"] = "queued"
+                jobs[location]["queue_position"] = _queue_position_for(location)
+                _write_job_file(location, _build_job_payload(jobs[location]))
+                app.logger.info(
+                    "[SCRAPE] All %s slots busy. Queuing '%s' at position #%s (skip_images=%s).",
+                    MAX_CONCURRENT_SCRAPERS,
+                    location,
+                    jobs[location]["queue_position"],
+                    skip_images,
+                )
 
         else:
             app.logger.info(
-                f"[SCRAPE] Poll for '{location}' "
-                f"(status={job['status']}, images={len(job['images'])})"
+                "[SCRAPE] Poll for '%s' (status=%s, images=%s)",
+                location,
+                job["status"],
+                len(job["images"]),
             )
 
-        return jsonify({
-            'success': True,
-            'status': job['status'],          # "queued" | "running" | "done" | "error"
-            'images': job['images'],
-            'error': job.get('error'),
-            'queue_position': job.get('queue_position'),
-            'max_concurrent': MAX_CONCURRENT_SCRAPERS,
-        })
+        _sync_job_from_file(location)
+        job = jobs[location]
 
-
-@app.route('/status', methods=['GET'])
-def status():
-    """Returns a summary of all known jobs and current concurrency state."""
-    with jobs_lock:
-        summary = {
-            'max_concurrent': MAX_CONCURRENT_SCRAPERS,
-            'active_slots_used': MAX_CONCURRENT_SCRAPERS - scraper_semaphore._value,
-            'queued_count': pending_queue.qsize(),
-            'jobs': {
-                loc: {
-                    'status': j['status'],
-                    'images_found': len(j['images']),
-                    'queue_position': j.get('queue_position'),
-                    'started_at': j['started_at'].isoformat() if j.get('started_at') else None,
-                    'completed_at': j['completed_at'].isoformat() if j.get('completed_at') else None,
-                }
-                for loc, j in jobs.items()
+        return jsonify(
+            {
+                "success": True,
+                "status": job["status"],
+                "images": job["images"],
+                "error": job.get("error"),
+                "queue_position": job.get("queue_position"),
+                "max_concurrent": MAX_CONCURRENT_SCRAPERS,
             }
+        )
+
+
+@app.route("/status", methods=["GET"])
+def status():
+    with jobs_lock:
+        _reap_finished_processes()
+        for location in list(jobs.keys()):
+            _sync_job_from_file(location)
+
+        summary = {
+            "max_concurrent": MAX_CONCURRENT_SCRAPERS,
+            "active_slots_used": len(running_processes),
+            "queued_count": len(pending_queue),
+            "jobs": {
+                location: {
+                    "status": job["status"],
+                    "images_found": len(job["images"]),
+                    "queue_position": job.get("queue_position"),
+                    "started_at": _serialize_dt(job.get("started_at")),
+                    "completed_at": _serialize_dt(job.get("completed_at")),
+                }
+                for location, job in jobs.items()
+            },
         }
     return jsonify(summary)
 
 
-if __name__ == '__main__':
-    app.logger.info(
-        f"Starting scraper service — max concurrent jobs: {MAX_CONCURRENT_SCRAPERS}"
-    )
-    port = int(os.environ.get('PORT', 5000))
-    host = os.environ.get('HOST', '0.0.0.0')
+if __name__ == "__main__":
+    app.logger.info("Starting scraper service, max concurrent jobs: %s", MAX_CONCURRENT_SCRAPERS)
+    _ensure_job_dir()
+    port = int(os.environ.get("PORT", 5000))
+    host = os.environ.get("HOST", "0.0.0.0")
     app.run(host=host, port=port, threaded=True)
