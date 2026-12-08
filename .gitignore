@@ -3,5 +3,6 @@ downloaded_images/
 __pycache__/
 downloaded_images/
 drivers/chromedriver.exe
-config.bat
 node_modules
+!.env.example
+config.bat
